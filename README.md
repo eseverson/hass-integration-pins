@@ -41,6 +41,8 @@ The panel appears in the sidebar for admin users. It needs outbound HTTPS to `py
 
 **From a folder** — pick an integration's directory from a checkout on the machine your browser runs on, e.g. `homeassistant/components/zha`, and the panel uploads it. Pick the integration's own directory, not the whole checkout. Home Assistant never needs to reach that machine, which is what makes this work when core runs in a container and the checkout lives on the host. The upload is held for 15 minutes for Compare and Pin. It has no other copy, so unpinning keeps it in `integration_pins_retired/` and there is no Re-pin; the version is your core's plus a hash of the files, like `2026.9.1+local.3fa94c1`.
 
+**Disable (no-op)** switches a core integration off, which Home Assistant itself has no way to do — for one whose discovery misbehaves, or that you never want loaded. It replaces the integration with a generated stand-in that imports nothing from it: every config flow, discovered or started by hand, aborts with a "disabled" message, and any config entry it already has fails to set up, with a line in the log saying why. A manifest without discovery matchers would not be enough, since core compiles its matchers in and keeps routing discoveries to the domain. The panel warns when the domain has config entries or loaded integrations that depend on it, and the pin shows as **Disabled**. Its range defaults to `>=` your core, since there is no code to go out of date. Entity domains such as `sensor`, Home Assistant's own system integrations, virtual integrations and anything Integration Pins needs to run cannot be disabled. Unpin to bring the bundled integration back.
+
 **Compare with running code** says which files differ from what you are running, or that a release is identical to it and pinning would change nothing. Pin runs it for you if you have not: the first press shows what the change would do, the second commits it. The domain field links the integration's upstream history, where **changed since &lt;release&gt;** is the commits between that release and now; each changed file links to the commits that touched it.
 
 When other integrations are built on the one you picked, the form says how many depend on it and which of those are loaded here.
@@ -86,6 +88,7 @@ custom_components/integration_pins/
   manager.py        orchestrates pins, evaluates ranges, syncs Repair issues
   pinner.py         PyPI and GitHub lookup, download/verify, comparison, extract/retire
   alias.py          the shim each pin carries so importers of its domain get the pinned code
+  noop.py           the generated stand-in that disables an integration
   uploads.py        folder uploads: HTTP view, validation, in-memory staging
   store.py          .storage/integration_pins persistence
   websocket.py      integration_pins/* commands used by the panel

@@ -9,7 +9,7 @@
  * it only changes when Home Assistant restarts. Anything the running backend does not
  * advertise is hidden, and the page says why, instead of sending a request its older
  * websocket schema would reject with a validation error. */
-const PANEL_FEATURES = ["in_use", "domain_info", "compare", "git", "retired", "custom_integrations", "git_repo", "upload", "confirm_replace_foreign"];
+const PANEL_FEATURES = ["in_use", "domain_info", "compare", "git", "retired", "custom_integrations", "git_repo", "upload", "confirm_replace_foreign", "noop"];
 const CORE_REPO = "home-assistant/core";
 
 /* owner/name from what was typed or pasted, as pinner.normalize_repo reads it; empty
@@ -39,6 +39,37 @@ const STATUS_HELP = {
   missing: "Pin is recorded but custom_components/<domain> is gone; the bundled version is running.",
   foreign:
     "custom_components/<domain> exists but was not written by this pin (marker mismatch). Unpinning removes only the pin and leaves the directory alone.",
+};
+
+/* A no-op pin has no code to name, so what it is stands in for a version and for "Active". */
+export const isNoop = (pin) => pin?.source === "noop";
+
+export const statusLabel = (pin) =>
+  isNoop(pin) && pin.status === "active" ? "Disabled" : STATUS_LABEL[pin.status] || pin.status;
+
+export const statusHelp = (pin) =>
+  isNoop(pin) && pin.status === "active"
+    ? "The no-op is loaded: discoveries are turned away and config entries fail to set up. Unpin to bring the bundled integration back."
+    : STATUS_HELP[pin.status] || "";
+
+/* A release pin is only known to work on the core it was checked on; a no-op has no code
+ * to drift, so it stays valid from here on. */
+export const defaultRange = (coreVersion, noop = false) => `${noop ? ">=" : "=="}${coreVersion}`;
+
+/* What disabling a domain takes down with it, from domain_info. */
+export const noopWarnings = (info) => {
+  if (!info) return [];
+  const d = info.domain;
+  const out = [];
+  const entries = info.config_entries || 0;
+  if (entries)
+    out.push(`${d} has ${entries} config ${entries === 1 ? "entry" : "entries"} here. ${entries === 1 ? "It fails" : "They fail"} to set up while ${d} is disabled, and come back when you unpin.`);
+  const loaded = info.loaded_dependents || [];
+  if (loaded.length) {
+    const shown = loaded.slice(0, 6).join(", ") + (loaded.length > 6 ? `, +${loaded.length - 6} more` : "");
+    out.push(`${loaded.length} loaded integration${loaded.length === 1 ? " depends" : "s depend"} on ${d} (${shown}) and will most likely fail to set up without it.`);
+  }
+  return out;
 };
 
 const fmtBytes = (n) => {
@@ -305,6 +336,46 @@ class IntegrationPinsPanel extends HTMLElement {
     };
   }
 
+  /* Disabling takes the same two presses as pinning: the first compares the no-op with
+   * the running code, the second commits it. */
+  async _disable(form) {
+    const domain = (form?.domain?.value || "").trim().toLowerCase();
+    const info = this._domainInfo?.domain === domain ? this._domainInfo : null;
+    this._fieldErrors = {};
+    if (!domain) this._fieldErrors.domain = "Pick an integration first";
+    else if (info?.noop_refused) this._fieldErrors.domain = info.noop_refused;
+    if (Object.keys(this._fieldErrors).length) return this._paintFieldErrors();
+    const core = this._snapshot.core_version;
+    // Only the untouched default: a range typed in is the user's.
+    if (form.core_range.value.trim() === defaultRange(core)) form.core_range.value = defaultRange(core, true);
+    const key = `noop|${domain}`;
+    if (this._comparedKey !== key) {
+      const r = await this._call({ type: "integration_pins/compare", domain, noop: true }, `Comparing ${domain} with a no-op…`);
+      this._compare = r;
+      this._comparedKey = r ? key : null;
+      this._migrationBlocked = false;
+      this._ackMigration = false;
+      this._pinNeedsConfirm = Boolean(r);
+      this._render();
+      return;
+    }
+    const r = await this._sendPin(
+      {
+        type: "integration_pins/pin",
+        domain,
+        noop: true,
+        core_range: form.core_range.value.trim(),
+        reason: form.reason.value.trim(),
+      },
+      `Disabling ${domain}…`,
+      foreignTarget(this._compare)
+    );
+    if (r) {
+      this._notice = `Disabled ${domain}. Restart Home Assistant to apply.`;
+      this._resetAddForm();
+    }
+  }
+
   _candidateKey(chosen) {
     return `${this._source}|${chosen.domain}|${chosen.label}|${chosen.payload.upload_id || ""}`;
   }
@@ -416,7 +487,9 @@ class IntegrationPinsPanel extends HTMLElement {
     } else {
       fate = pin?.status === "missing"
         ? `custom_components/${domain}/ is already gone, so only the pin is removed.`
-        : pin && (pin.source === "pypi" || pin.source === "git")
+        : isNoop(pin)
+          ? `custom_components/${domain}/ is deleted; it is only the generated no-op, so disabling again writes a new one.`
+          : pin && (pin.source === "pypi" || pin.source === "git")
           ? `custom_components/${domain}/ is deleted; it came from ${pin.source === "git" ? `a commit in ${pin.git_repo || CORE_REPO}` : "a release on PyPI"}, so re-pinning fetches it again.`
           : `custom_components/${domain}/ is moved to integration_pins_retired/, since this copy exists nowhere else.`;
       fate += "\nThe bundled version is used after the next restart.";
@@ -426,7 +499,9 @@ class IntegrationPinsPanel extends HTMLElement {
     if (r !== null) {
       this._notice = r.override === "left"
         ? `Unpinned ${domain}. custom_components/${domain}/ was left in place.`
-        : `Unpinned ${domain}. Restart Home Assistant to apply.`;
+        : isNoop(pin)
+          ? `Unpinned ${domain}. Restart Home Assistant to bring back the bundled integration.`
+          : `Unpinned ${domain}. Restart Home Assistant to apply.`;
     }
     this._render();
   }
@@ -505,6 +580,14 @@ class IntegrationPinsPanel extends HTMLElement {
 
   _confirmHtml() {
     if (!this._pinNeedsConfirm || !this._compare) return "";
+    if (this._compare.noop) {
+      return `
+      <div class="info-box">
+        <ha-icon icon="mdi:gesture-tap-button"></ha-icon>
+        <div>That is what disabling ${esc(this._compare.domain)} would change: its code is replaced by a
+        stand-in that turns every discovery and setup away. Press <strong>Disable</strong> again to go ahead.</div>
+      </div>`;
+    }
     return `
       <div class="info-box">
         <ha-icon icon="mdi:gesture-tap-button"></ha-icon>
@@ -516,6 +599,13 @@ class IntegrationPinsPanel extends HTMLElement {
   _compareHtml() {
     const c = this._compare;
     if (!c) return "";
+    if (c.identical && c.noop) {
+      return `
+        <div class="ok-box">
+          <ha-icon icon="mdi:check-circle-outline"></ha-icon>
+          <div><strong>${esc(c.domain)}</strong> is already disabled by this no-op. Disabling it again would change nothing.</div>
+        </div>`;
+    }
     if (c.identical) {
       return `
         <div class="ok-box">
@@ -579,6 +669,15 @@ class IntegrationPinsPanel extends HTMLElement {
   }
 
   async _repin(pin) {
+    if (isNoop(pin)) {
+      const r = await this._sendPin(
+        { type: "integration_pins/pin", domain: pin.domain, noop: true, core_range: pin.core_range, reason: pin.reason },
+        `Writing the no-op for ${pin.domain} again…`,
+        null
+      );
+      if (r) this._notice = `Disabled ${pin.domain} again. Restart to load it.`;
+      return this._render();
+    }
     const git = pin.source === "git";
     const source = git
       ? { git_ref: pin.git_sha, ...(this._backendHas("git_repo") ? { git_repo: pin.git_repo || CORE_REPO } : {}) }
@@ -666,9 +765,13 @@ class IntegrationPinsPanel extends HTMLElement {
     this._resetting = false;
     root.innerHTML = this._html();
     if (saved) {
+      // Every typed value comes back, the range included even though it renders with a
+      // default; checkboxes render from state already.
       const f = root.querySelector("#add-form");
-      for (const [k, v] of Object.entries(saved)) if (f && f[k] && f[k].value === "" && k !== "version") f[k].value = v;
-      if (f && saved.version && f.version) f.version.value = saved.version;
+      for (const [k, v] of Object.entries(saved)) {
+        const el = f?.elements.namedItem(k);
+        if (el && el.type !== "checkbox" && el.type !== "file") el.value = v;
+      }
     }
     this._paintDomainAids();
   }
@@ -678,10 +781,11 @@ class IntegrationPinsPanel extends HTMLElement {
   _paintDomainAids() {
     const box = this.shadowRoot.getElementById("form-messages");
     if (box) {
+      const noop = Boolean(this._compare?.noop);
       box.innerHTML = [
-        this._sourceWarningHtml(),
-        this._domainWarningHtml(),
-        this._preimportedHtml(),
+        noop ? "" : this._sourceWarningHtml(),
+        noop ? this._noopWarningHtml() : this._domainWarningHtml(),
+        noop ? "" : this._preimportedHtml(),
         this._migrationHtml(),
         this._compareHtml(),
         this._foreignHtml(),
@@ -875,6 +979,17 @@ class IntegrationPinsPanel extends HTMLElement {
       </div>`;
   }
 
+  _noopWarningHtml() {
+    const info = this._domainInfo?.domain === this._compare?.domain ? this._domainInfo : null;
+    const lines = noopWarnings(info);
+    if (!lines.length) return "";
+    return `
+      <div class="warn-box">
+        <ha-icon icon="mdi:alert"></ha-icon>
+        <div>${lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>
+      </div>`;
+  }
+
   _preimportedHtml() {
     const info = this._domainInfo;
     if (!info?.preimported) return "";
@@ -936,6 +1051,8 @@ class IntegrationPinsPanel extends HTMLElement {
       }
       case "compare":
         return this._runCompare();
+      case "disable":
+        return this._disable(this.shadowRoot.querySelector("#add-form"));
       case "restart":
         return this._restart();
       case "refresh":
@@ -1084,14 +1201,14 @@ class IntegrationPinsPanel extends HTMLElement {
     return `
       <div class="row ${esc(p.status)}">
         <div class="cell"><b>${esc(p.domain)}</b>${p.source === "adopted" || p.source === "upload" ? ` <span class="tag">${esc(p.source)}</span>` : ""}</div>
-        <div class="cell mono">${esc(p.pinned_version)}${p.source === "git" ? `<div class="small">${this._gitOrigin(p)}</div>` : ""}${p.source === "upload" ? `<div class="small">from ${esc(p.upload_label)}</div>` : ""}</div>
+        <div class="cell mono">${isNoop(p) ? `<span class="tag">no-op</span> Disabled` : esc(p.pinned_version)}${p.source === "git" ? `<div class="small">${this._gitOrigin(p)}</div>` : ""}${p.source === "upload" ? `<div class="small">from ${esc(p.upload_label)}</div>` : ""}</div>
         <div class="cell mono">${esc(p.core_range || "any")}</div>
-        <div class="cell"><span class="chip ${esc(p.status)}" title="${esc(STATUS_HELP[p.status] || "")}">${esc(STATUS_LABEL[p.status] || p.status)}</span></div>
+        <div class="cell"><span class="chip ${esc(isNoop(p) && p.status === "active" ? "disabled" : p.status)}" title="${esc(statusHelp(p))}">${esc(statusLabel(p))}</span></div>
         <div class="cell actions">${actions}</div>
         <div class="detail">
           ${p.reason ? `<div><span class="muted">Reason:</span> ${esc(p.reason)}</div>` : ""}
-          <div class="muted small">Pinned on ${esc((p.created || "").slice(0, 10))} while running core ${esc(p.core_at_pin || "?")}.</div>
-          ${p.status !== "active" ? `<div class="small">${esc(STATUS_HELP[p.status])}</div>` : ""}
+          <div class="muted small">${isNoop(p) ? "Disabled" : "Pinned"} on ${esc((p.created || "").slice(0, 10))} while running core ${esc(p.core_at_pin || "?")}.</div>
+          ${p.status !== "active" || isNoop(p) ? `<div class="small">${esc(statusHelp(p))}</div>` : ""}
           ${importersNote(p) ? `<div class="small warning-text">${esc(importersNote(p))}</div>` : ""}
           ${reqDiff}
           ${editing ? this._editForm(p) : ""}
@@ -1108,7 +1225,7 @@ class IntegrationPinsPanel extends HTMLElement {
 
   _reqDiff(p) {
     const ov = p.override || {};
-    if (!ov.present) return "";
+    if (!ov.present || isNoop(p)) return "";
     const a = new Set(ov.requirements || []);
     const b = new Set(ov.core_requirements || []);
     const onlyPinned = [...a].filter((x) => !b.has(x));
@@ -1195,7 +1312,7 @@ class IntegrationPinsPanel extends HTMLElement {
             </label>
             <label>
               <span class="label-row">Valid for core</span>
-              <input name="core_range" value="==${esc(snap.core_version)}" class="mono">
+              <input name="core_range" value="${esc(defaultRange(snap.core_version))}" class="mono">
             </label>
             <label class="grow">
               <span class="label-row">Reason</span>
@@ -1204,12 +1321,16 @@ class IntegrationPinsPanel extends HTMLElement {
             <div class="form-actions">
               <ha-button type="submit" raised ${this._busy ? "disabled" : ""}>Pin</ha-button>
               <ha-button data-action="compare" ${this._busy ? "disabled" : ""}>Compare with running code</ha-button>
+              ${this._backendHas("noop") ? `<ha-button class="danger" data-action="disable" ${this._busy ? "disabled" : ""}>Disable (no-op)</ha-button>` : ""}
             </div>
             <div id="form-messages" class="span-all"></div>
           </form>
           <div class="muted small">
             Tip: pick the last release where the integration worked. The default range is only the core you are
             running now, so after your next core upgrade you get a warning and can decide whether to keep the pin.
+            ${this._backendHas("noop") ? `<br><b>Disable (no-op)</b> swaps the integration for a stand-in that does nothing, for one
+            whose discovery misbehaves or that you never want loaded: discoveries are turned away and its config entries fail to set up
+            until you unpin it. Its range defaults to <code>&gt;=</code> your core, since there is no code to go out of date.` : ""}
           </div>
         </div>
       </ha-card>`;
@@ -1345,6 +1466,7 @@ class IntegrationPinsPanel extends HTMLElement {
       .actions { justify-content: flex-end; }
       .chip { padding: 2px 10px; border-radius: 12px; font-size: 0.8em; font-weight: 500; white-space: nowrap; }
       .chip.active { background: rgba(67,160,71,.2); color: var(--success-color, #43a047); }
+      .chip.disabled { background: var(--secondary-background-color); color: var(--secondary-text-color); border: 1px solid var(--divider-color); }
       #domain-links:empty { display: none; }
       .grid-form > label > .label-row { display: flex; align-items: center; justify-content: space-between;
         gap: 8px; min-height: 26px; }
