@@ -697,7 +697,12 @@ def _write_into(staging: Path, rel: str, data: bytes) -> None:
 
 
 def _finalize(
-    staging: Path, domain: str, version: str, core_version: str, marker_extra: dict[str, Any] | None
+    staging: Path,
+    domain: str,
+    version: str,
+    core_version: str,
+    marker_extra: dict[str, Any] | None,
+    with_alias: bool = True,
 ) -> None:
     manifest_path = staging / "manifest.json"
     if not manifest_path.is_file():
@@ -706,7 +711,8 @@ def _finalize(
     # Custom integrations must declare a version; core manifests don't.
     manifest["version"] = version
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    install_alias(staging)
+    if with_alias:
+        install_alias(staging)
     write_marker(staging, domain, version, core_version, marker_extra)
 
 
@@ -745,13 +751,18 @@ def install_component(
     config_dir: str,
     core_version: str,
     marker_extra: dict[str, Any] | None = None,
+    with_alias: bool = True,
 ) -> Path:
-    """Install already-fetched files as custom_components/<domain>."""
+    """Install already-fetched files as custom_components/<domain>.
+
+    `with_alias` False leaves out the shim that hands the pin to importers of the bundled
+    name: a no-op has nothing for them, and they are better off with the bundled modules.
+    """
 
     def populate(staging: Path) -> None:
         for rel, data in files.items():
             _write_into(staging, rel, data)
-        _finalize(staging, domain, version, core_version, marker_extra)
+        _finalize(staging, domain, version, core_version, marker_extra, with_alias)
 
     return _atomic_install(domain, config_dir, populate)
 

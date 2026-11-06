@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import logging
 from typing import Any
 
@@ -14,7 +15,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.start import async_at_started
 
-from . import alias, pinner, uploads
+from . import alias, noop, pinner, uploads
 from .const import (
     DOMAIN,
     FEATURES,
@@ -23,8 +24,10 @@ from .const import (
     OVERRIDE_DELETED,
     OVERRIDE_LEFT,
     OVERRIDE_RETIRED,
+    REFETCHABLE_SOURCES,
     RETIRED_DIRNAME,
     SOURCE_GIT,
+    SOURCE_NOOP,
     SOURCE_PYPI,
     SOURCE_UPLOAD,
     ISSUE_FOREIGN,
@@ -49,10 +52,11 @@ SIGNAL_UPDATED = f"{DOMAIN}_updated"
 MIGRATION_FILES = ["config_flow.py", "__init__.py"]
 
 
-def _one_source(version: str, git_ref: str, upload_id: str) -> None:
-    if sum(bool(s) for s in (version, git_ref, upload_id)) != 1:
+def _one_source(version: str, git_ref: str, upload_id: str, disable: bool = False) -> None:
+    if sum(bool(s) for s in (version, git_ref, upload_id, disable)) != 1:
         raise PinError(
-            "Take the code from exactly one of a release, a git ref or an uploaded folder"
+            "Take the code from exactly one of a release, a git ref or an uploaded folder, "
+            "or disable the integration"
         )
 
 
@@ -134,9 +138,11 @@ class PinManager:
                     "status": status,
                     "in_range": pinner.version_in_range(CORE_VERSION, pin.core_range),
                     "override": info,
-                    # Only the running pin says anything about who imports it.
+                    # Only the running pin says anything about who imports it, and a
+                    # no-op offers importers nothing, so it never claimed to reach them.
                     "importers": alias.importers(pin.domain)
                     if status in (STATUS_ACTIVE, STATUS_OUT_OF_RANGE)
+                    and pin.source != SOURCE_NOOP
                     else None,
                 }
             )
@@ -210,6 +216,9 @@ class PinManager:
             "loaded_dependents": [d for d in dependents if d in in_use],
             # Imported by bootstrap before any pin can load, so importers keep the bundled code.
             "preimported": domain in self._preimported,
+            # What disabling it would leave failing to set up.
+            "config_entries": len(self.hass.config_entries.async_entries(domain)),
+            "noop_refused": await self.hass.async_add_executor_job(noop.refusal, domain),
         }
 
     async def async_compare(
@@ -219,16 +228,23 @@ class PinManager:
         git_ref: str = "",
         git_repo: str = GITHUB_REPO,
         upload_id: str = "",
+        disable: bool = False,
     ) -> dict[str, Any]:
         """Which files of an integration differ between a candidate and the running code."""
         domain = domain.strip().lower()
         version = version.strip()
         git_ref = git_ref.strip()
         upload_id = upload_id.strip()
-        _one_source(version, git_ref, upload_id)
+        _one_source(version, git_ref, upload_id, disable)
         session = async_get_clientsession(self.hass)
 
-        if upload_id:
+        if disable:
+            files = await self.hass.async_add_executor_job(noop.build, domain, CORE_VERSION)
+            candidate = pinner.digest_files(files)
+            probe = None  # the stand-in never reads, or migrates, a stored entry
+            label = "a no-op"
+            since = ""
+        elif upload_id:
             upload = self._upload_for(upload_id, domain)
             files = upload.files
             candidate = pinner.digest_files(files)
@@ -267,7 +283,8 @@ class PinManager:
             "version": label,
             "compared_with": compared_with,
             "since": since,
-            "migration": self.async_migration_check(domain, probe),
+            "noop": disable,
+            "migration": None if probe is None else self.async_migration_check(domain, probe),
             "identical": not (result["added"] or result["removed"] or result["changed"]),
         }
 
@@ -450,12 +467,13 @@ class PinManager:
         git_repo: str = GITHUB_REPO,
         upload_id: str = "",
         confirm_replace_foreign: bool = False,
+        disable: bool = False,
     ) -> Pin:
         domain = domain.strip().lower()
         version = version.strip()
         git_ref = git_ref.strip()
         upload_id = upload_id.strip()
-        _one_source(version, git_ref, upload_id)
+        _one_source(version, git_ref, upload_id, disable)
         pinner.parse_range(core_range)
         if domain == DOMAIN:
             raise PinError("Refusing to pin integration_pins itself")
@@ -473,7 +491,10 @@ class PinManager:
             ):
                 raise ForeignDirectoryNotConfirmed(foreign)
             session = async_get_clientsession(self.hass)
-            if upload_id:
+            if disable:
+                pinned_version, provenance = await self._async_install_noop(domain)
+                source = SOURCE_NOOP
+            elif upload_id:
                 pinned_version, provenance = await self._async_install_from_upload(
                     domain, upload_id, acknowledge_migration
                 )
@@ -591,6 +612,27 @@ class PinManager:
         self.uploads.discard(upload_id)
         return upload.version, provenance
 
+    async def _async_install_noop(self, domain: str) -> tuple[str, dict[str, str]]:
+        """Replace `domain` with a generated stand-in that disables it.
+
+        No migration guard: the stand-in refuses every config entry without reading it.
+        """
+        files = await self.hass.async_add_executor_job(noop.build, domain, CORE_VERSION)
+        version = noop.version(CORE_VERSION)
+        _LOGGER.info("Disabling %s with a no-op override", domain)
+        await self.hass.async_add_executor_job(
+            partial(
+                pinner.install_component,
+                files,
+                domain,
+                version,
+                self.hass.config.config_dir,
+                CORE_VERSION,
+                with_alias=False,
+            )
+        )
+        return version, {}
+
     async def async_adopt(
         self, domain: str, pinned_version: str, core_range: str, reason: str
     ) -> Pin:
@@ -642,8 +684,8 @@ class PinManager:
         async with self._lock:
             if not keep_files:
                 # PyPI and git pins record where they came from, so the files can be fetched
-                # again; adopted and uploaded ones exist nowhere else.
-                keep_a_copy = pin.source not in (SOURCE_PYPI, SOURCE_GIT)
+                # again, and a no-op is generated; adopted and uploaded ones exist nowhere else.
+                keep_a_copy = pin.source not in REFETCHABLE_SOURCES
                 outcome, retired = await self.hass.async_add_executor_job(
                     pinner.remove_override,
                     domain,

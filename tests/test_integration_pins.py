@@ -1158,6 +1158,7 @@ async def test_snapshot_advertises_what_this_backend_can_do(
     assert "upload" in snap["features"]
     assert "confirm_replace_foreign" in snap["features"]
     assert "unpin_keeps_replaced" in snap["features"]
+    assert "noop" in snap["features"]
 
 
 async def test_version_listing_carries_release_dates(
@@ -2334,3 +2335,265 @@ async def test_domain_info_says_when_bootstrap_imports_the_domain_first(
     await client.send_json_auto_id({"type": f"{DOMAIN}/domain_info", "domain": domain})
 
     assert (await client.receive_json())["result"]["preimported"] is preimported
+
+
+# -- disabling with a no-op ---------------------------------------------------
+
+
+async def _disable(client, domain: str = FAKE_DOMAIN, **extra) -> dict:
+    await client.send_json_auto_id({"type": f"{DOMAIN}/pin", "domain": domain, "noop": True, **extra})
+    return await client.receive_json()
+
+
+async def test_disabling_writes_a_no_op_built_from_the_bundled_manifest(
+    hass: HomeAssistant, setup, hass_ws_client, tmp_path
+):
+    client = await hass_ws_client(hass)
+
+    msg = await _disable(client, "airzone", core_range=f">={CORE_VERSION}")
+
+    assert msg["success"], msg
+    assert msg["result"]["source"] == "noop"
+    assert msg["result"]["pinned_version"] == f"{CORE_VERSION}+noop"
+    override = tmp_path / "custom_components" / "airzone"
+    assert sorted(p.relative_to(override).as_posix() for p in override.rglob("*") if p.is_file()) == [
+        MARKER_FILE,
+        "__init__.py",
+        "config_flow.py",
+        "manifest.json",
+        "strings.json",
+        "translations/en.json",
+    ]
+    manifest = json.loads((override / "manifest.json").read_text())
+    # The bundled manifest has a dhcp matcher, loggers and a requirement; none survive.
+    assert manifest == {
+        "domain": "airzone",
+        "name": "Airzone (disabled)",
+        "codeowners": [],
+        "config_flow": True,
+        "documentation": "https://www.home-assistant.io/integrations/airzone",
+        "integration_type": "hub",
+        "iot_class": "local_polling",
+        "requirements": [],
+        "version": f"{CORE_VERSION}+noop",
+    }
+    # The schema version is the bundled flow's (1.2 for airzone), so no migration runs.
+    assert pinner.config_entry_schema((override / "config_flow.py").read_text()) == (1, 2)
+    abort = json.loads((override / "translations/en.json").read_text())["config"]["abort"]
+    assert "disabled" in abort["disabled"]
+
+    await client.send_json_auto_id({"type": f"{DOMAIN}/list"})
+    (pin,) = (await client.receive_json())["result"]["pins"]
+    assert pin["status"] == "pending"
+    assert pin["core_range"] == f">={CORE_VERSION}"
+
+
+def test_a_no_op_imports_nothing_from_the_integration_it_replaces():
+    import ast
+
+    from custom_components.integration_pins import noop
+
+    files = noop.build("adax", CORE_VERSION)
+    for name in ("__init__.py", "config_flow.py"):
+        for node in ast.walk(ast.parse(files[name])):
+            if isinstance(node, ast.ImportFrom):
+                assert node.level == 0, f"{name} imports from its own package"
+                assert not (node.module or "").startswith("homeassistant.components"), name
+            if isinstance(node, ast.Import):
+                assert not any(a.name.startswith("homeassistant.components") for a in node.names)
+    assert pinner.config_entry_schema(files["config_flow.py"].decode()) == (2, 1)
+
+
+def test_a_no_op_of_an_integration_without_a_config_flow_has_none_either():
+    from custom_components.integration_pins import noop
+
+    files = noop.build("command_line", CORE_VERSION)
+
+    assert sorted(files) == ["__init__.py", "manifest.json"]
+    assert json.loads(files["manifest.json"])["config_flow"] is False
+
+
+@pytest.mark.parametrize(
+    ("domain", "why"),
+    [
+        ("sensor", "entity domain"),
+        ("http", "part of Home Assistant itself"),
+        ("homeassistant", "part of Home Assistant itself"),
+        ("3_day_blinds", "virtual integration"),
+        ("not_a_domain", "not a core integration"),
+    ],
+)
+async def test_disabling_refuses_what_would_take_out_more_than_one_integration(
+    hass: HomeAssistant, setup, hass_ws_client, tmp_path, domain, why
+):
+    client = await hass_ws_client(hass)
+
+    msg = await _disable(client, domain)
+
+    assert not msg["success"]
+    assert why in msg["error"]["message"]
+    assert not (tmp_path / "custom_components" / domain).exists()
+
+
+def test_disabling_refuses_what_integration_pins_needs_to_run(monkeypatch):
+    from custom_components.integration_pins import noop
+
+    # Every dependency is a system integration today; this holds if one stops being one.
+    monkeypatch.setattr(noop, "_REFUSED_TYPES", {})
+
+    assert "remove the panel" in noop.refusal("websocket_api")
+    assert "remove the panel" in noop.refusal("file_upload")  # through frontend
+    assert noop.refusal("airzone") is None
+
+
+async def test_compare_against_a_no_op_shows_the_bundled_code_removed(
+    hass: HomeAssistant, setup, hass_ws_client
+):
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id({"type": f"{DOMAIN}/compare", "domain": "airzone", "noop": True})
+    msg = await client.receive_json()
+
+    assert msg["success"], msg
+    result = msg["result"]
+    assert result["noop"] is True
+    assert result["version"] == "a no-op"
+    assert result["compared_with"] == f"core {CORE_VERSION}"
+    assert "climate.py" in result["removed"]
+    assert "manifest.json" in result["changed"]
+    assert result["migration"] is None
+    assert not result["identical"]
+
+
+async def test_a_no_op_takes_no_other_source(hass: HomeAssistant, setup, hass_ws_client):
+    client = await hass_ws_client(hass)
+
+    msg = await _disable(client, version=FAKE_VERSION)
+
+    assert not msg["success"]
+    assert "exactly one" in msg["error"]["message"]
+
+
+async def test_a_running_no_op_is_active_and_says_nothing_about_importers(
+    hass: HomeAssistant, setup, hass_ws_client, tmp_path
+):
+    client = await hass_ws_client(hass)
+    assert (await _disable(client))["success"]
+    _mark_loaded(hass, FAKE_DOMAIN, tmp_path / "custom_components" / FAKE_DOMAIN)
+    # Even with the bundled package imported, nothing claimed to reach its importers.
+    sys.modules.setdefault(f"custom_components.{FAKE_DOMAIN}", types.ModuleType("pinned"))
+    try:
+        await client.send_json_auto_id({"type": f"{DOMAIN}/check"})
+        assert (await client.receive_json())["success"]
+        await client.send_json_auto_id({"type": f"{DOMAIN}/list"})
+        (pin,) = (await client.receive_json())["result"]["pins"]
+    finally:
+        sys.modules.pop(f"custom_components.{FAKE_DOMAIN}", None)
+
+    assert pin["status"] == "active"
+    assert pin["importers"] is None
+    assert pin["override"]["alias"] is False
+    assert not ir.async_get(hass).async_get_issue(DOMAIN, f"pin_not_aliased_{FAKE_DOMAIN}")
+
+
+async def test_unpinning_a_no_op_deletes_it(hass: HomeAssistant, setup, hass_ws_client, tmp_path):
+    client = await hass_ws_client(hass)
+    assert (await _disable(client))["success"]
+
+    await client.send_json_auto_id({"type": f"{DOMAIN}/unpin", "domain": FAKE_DOMAIN})
+
+    assert (await client.receive_json())["result"]["override"] == "deleted"
+    assert not (tmp_path / "custom_components" / FAKE_DOMAIN).exists()
+    assert not (tmp_path / RETIRED_DIRNAME).exists()
+
+
+async def test_disabling_over_a_foreign_directory_asks_first(
+    hass: HomeAssistant, setup, hass_ws_client, tmp_path
+):
+    theirs = tmp_path / "custom_components" / FAKE_DOMAIN
+    theirs.mkdir(parents=True)
+    (theirs / "manifest.json").write_text(json.dumps({"domain": FAKE_DOMAIN, "name": "Sun Plus", "version": "3.1.0"}))
+    client = await hass_ws_client(hass)
+
+    msg = await _disable(client)
+
+    assert msg["error"]["code"] == "foreign_directory_not_confirmed"
+    assert (await _disable(client, confirm_replace_foreign=True))["success"]
+    assert json.loads((theirs / "manifest.json").read_text())["name"] == "Sun (disabled)"
+
+
+async def test_domain_info_counts_config_entries_and_says_whether_it_can_be_disabled(
+    hass: HomeAssistant, setup, hass_ws_client
+):
+    MockConfigEntry(domain="airzone", data={}).add_to_hass(hass)
+    MockConfigEntry(domain="airzone", data={}).add_to_hass(hass)
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id({"type": f"{DOMAIN}/domain_info", "domain": "airzone"})
+    airzone = (await client.receive_json())["result"]
+    await client.send_json_auto_id({"type": f"{DOMAIN}/domain_info", "domain": "sensor"})
+    sensor = (await client.receive_json())["result"]
+
+    assert airzone["config_entries"] == 2
+    assert airzone["noop_refused"] is None
+    assert sensor["config_entries"] == 0
+    assert "entity domain" in sensor["noop_refused"]
+
+
+@pytest.fixture
+def loaded_noop(hass: HomeAssistant, setup, tmp_path: Path):
+    """The no-op for FAKE_DOMAIN written by a pin, then loaded as Home Assistant would."""
+    from homeassistant import config_entries, loader
+
+    from custom_components.integration_pins import noop
+
+    pinner.install_component(
+        noop.build(FAKE_DOMAIN, CORE_VERSION),
+        FAKE_DOMAIN,
+        noop.version(CORE_VERSION),
+        str(tmp_path),
+        CORE_VERSION,
+        with_alias=False,
+    )
+    path = tmp_path / "custom_components" / FAKE_DOMAIN
+    sys.path.insert(0, str(tmp_path))
+    handler = config_entries.HANDLERS.get(FAKE_DOMAIN)
+    hass.data[loader.DATA_CUSTOM_COMPONENTS] = {
+        FAKE_DOMAIN: loader.Integration(
+            hass,
+            f"custom_components.{FAKE_DOMAIN}",
+            path,
+            json.loads((path / "manifest.json").read_text()),
+            {p.name for p in path.iterdir()},  # as the startup scan records them
+        )
+    }
+    hass.data[loader.DATA_INTEGRATIONS].pop(FAKE_DOMAIN, None)
+    yield path
+    sys.path.remove(str(tmp_path))
+    for name in [n for n in sys.modules if n.startswith(f"custom_components.{FAKE_DOMAIN}")]:
+        del sys.modules[name]
+    if handler is None:
+        config_entries.HANDLERS.pop(FAKE_DOMAIN, None)
+    else:
+        config_entries.HANDLERS[FAKE_DOMAIN] = handler
+
+
+@pytest.mark.parametrize("source", ["user", "bluetooth", "zeroconf", "dhcp", "integration_discovery"])
+async def test_a_no_op_turns_every_flow_away(hass: HomeAssistant, loaded_noop, source):
+    result = await hass.config_entries.flow.async_init(FAKE_DOMAIN, context={"source": source}, data={})
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "disabled"
+
+
+async def test_a_no_op_fails_a_stored_entry_visibly(hass: HomeAssistant, loaded_noop, caplog):
+    from homeassistant.config_entries import ConfigEntryState
+
+    entry = MockConfigEntry(domain=FAKE_DOMAIN, title="Home", data={})
+    entry.add_to_hass(hass)
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert "disabled by a no-op pin in Integration Pins" in caplog.text
+    assert "Migration" not in caplog.text

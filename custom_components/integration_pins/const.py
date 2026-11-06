@@ -39,6 +39,7 @@ FEATURES = (
     "upload",
     "unpin_keeps_replaced",
     "confirm_replace_foreign",
+    "noop",
 )
 
 # Where a pin's code came from.
@@ -46,6 +47,10 @@ SOURCE_PYPI = "pypi"  # extracted from a release wheel
 SOURCE_GIT = "git"  # fetched from a commit in the core repository
 SOURCE_ADOPTED = "adopted"  # a directory that was already there
 SOURCE_UPLOAD = "upload"  # a folder uploaded from the browser
+SOURCE_NOOP = "noop"  # a generated stand-in that disables the integration
+
+# Sources that can be produced again, so unpinning deletes them instead of retiring a copy.
+REFETCHABLE_SOURCES = (SOURCE_PYPI, SOURCE_GIT, SOURCE_NOOP)
 
 # Git pins come from core or from a fork of it laid out the same way.
 GITHUB_REPO = "home-assistant/core"

@@ -145,6 +145,7 @@ async def ws_versions(hass, connection, msg: dict[str, Any]) -> None:
         vol.Optional("reason", default=""): str,
         vol.Optional("acknowledge_migration", default=False): bool,
         vol.Optional("confirm_replace_foreign", default=False): bool,
+        vol.Optional("noop", default=False): bool,
     }
 )
 @websocket_api.async_response
@@ -160,6 +161,7 @@ async def ws_pin(hass, connection, msg: dict[str, Any]) -> None:
         git_repo=msg["git_repo"],
         upload_id=msg["upload_id"],
         confirm_replace_foreign=msg["confirm_replace_foreign"],
+        disable=msg["noop"],
     )
     connection.send_result(msg["id"], pin.as_dict())
 
@@ -255,6 +257,7 @@ async def ws_clear_retired(hass, connection, msg: dict[str, Any]) -> None:
         vol.Optional("git_ref", default=""): str,
         vol.Optional("git_repo", default=GITHUB_REPO): str,
         vol.Optional("upload_id", default=""): str,
+        vol.Optional("noop", default=False): bool,
     }
 )
 @websocket_api.async_response
@@ -268,5 +271,6 @@ async def ws_compare(hass, connection, msg: dict[str, Any]) -> None:
             msg["git_ref"],
             msg["git_repo"],
             upload_id=msg["upload_id"],
+            disable=msg["noop"],
         ),
     )
