@@ -76,11 +76,13 @@ Home Assistant logs a "custom integration ... has not been tested" warning for e
 ## Development
 
 ```
-uv venv --python 3.13 .venv && . .venv/bin/activate
+uv venv --python 3.14 .venv && . .venv/bin/activate
 uv pip install -r tests/requirements.txt
 uv pip install "home-assistant-frontend==<version from homeassistant/components/frontend/manifest.json>"
 pytest
 ```
+
+That tests the newest core with core's own harness, `pytest-homeassistant`. CI also runs the oldest release `hacs.json` accepts, which predates that harness: `uv venv --python 3.13`, then `uv pip install homeassistant==2026.2.3 pytest-homeassistant-custom-component`. The tests take helpers from whichever harness is installed (`tests/harness.py`).
 
 ```
 custom_components/integration_pins/

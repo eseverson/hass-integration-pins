@@ -1,2 +1,3 @@
+# What CI installs, for its pip cache key. The harness depends on the core version: pytest-homeassistant (core's own, 2026.11 on) or pytest-homeassistant-custom-component (older cores); see .github/workflows/test.yml.
 homeassistant
-pytest-homeassistant-custom-component
+pytest-homeassistant

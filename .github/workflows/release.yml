@@ -26,14 +26,18 @@ jobs:
 
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: tests/requirements.txt
 
       - name: Install Home Assistant and the test harness
         run: |
           python -m pip install --upgrade pip
-          pip install -r tests/requirements.txt
+          # Core's own harness, pytest-homeassistant, is released with each core and pins it,
+          # so its newest release names the newest core it can test (a day or so behind PyPI's).
+          VERSION=$(python -c "import json,urllib.request;print(json.load(urllib.request.urlopen('https://pypi.org/pypi/pytest-homeassistant/json'))['info']['version'])")
+          echo "Home Assistant $VERSION"
+          pip install "homeassistant==$VERSION" "pytest-homeassistant==$VERSION"
           FRONTEND=$(python -c "import json,os,homeassistant.components.frontend as f;print(json.load(open(os.path.join(os.path.dirname(f.__file__),'manifest.json')))['requirements'][0])")
           pip install "$FRONTEND"
 

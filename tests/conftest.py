@@ -9,6 +9,7 @@ import importlib.util
 import inspect
 import io
 import json
+import linecache
 import os
 import shutil
 import sys
@@ -17,7 +18,11 @@ from pathlib import Path
 
 import pytest
 
-pytest_plugins = "pytest_homeassistant_custom_component"
+try:
+    # Core's own harness (2026.11 on) loads itself through its entry point.
+    import pytest_homeassistant  # noqa: F401
+except ImportError:
+    pytest_plugins = "pytest_homeassistant_custom_component"
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +33,9 @@ def auto_enable_custom_integrations(enable_custom_integrations):
 _PACKAGE_DIR = str(Path(__file__).resolve().parent.parent / "custom_components" / "integration_pins")
 _COVERAGE = importlib.util.find_spec("coverage")
 _COVERAGE_DIR = str(Path(_COVERAGE.origin).parent) if _COVERAGE else "\0"
+# asyncio's debug mode (core's own harness turns it on) records where each future and
+# handle was created, and linecache stats every file on that stack to do it.
+_LINECACHE_FILE = linecache.__file__
 
 # Home Assistant's own loop protection skips file calls under pytest, so these stand in
 # for it. Path, tempfile, zipfile and shutil all come down to one of them.
@@ -66,6 +74,8 @@ def _integration_coroutine_on_the_loop() -> str | None:
         code = frame.f_code
         if code.co_filename.startswith(_COVERAGE_DIR):
             return None  # coverage's tracer resolving a file it has just seen
+        if code.co_filename == _LINECACHE_FILE:
+            return None  # asyncio debug mode capturing a source traceback
         if code.co_filename.startswith(_PACKAGE_DIR) and (
             code.co_flags & inspect.CO_COROUTINE or code.co_name.startswith(("async_", "_async_"))
         ):

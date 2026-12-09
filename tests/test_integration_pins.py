@@ -15,7 +15,6 @@ from pathlib import Path
 
 import aiohttp
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.const import __version__ as CORE_VERSION
 from homeassistant.core import HomeAssistant
@@ -30,6 +29,7 @@ from custom_components.integration_pins.const import (
 )
 
 from .conftest import FAKE_DOMAIN, FAKE_VERSION, build_fake_wheel
+from .harness import MockConfigEntry
 
 
 @pytest.fixture
@@ -1819,11 +1819,11 @@ async def test_expired_uploads_are_freed_without_another_request(
 ):
     from datetime import timedelta
 
-    from pytest_homeassistant_custom_component.common import async_fire_time_changed
-
     from homeassistant.util import dt as dt_util
 
     from custom_components.integration_pins import uploads
+
+    from .harness import async_fire_time_changed
 
     staging = hass.data[DOMAIN].uploads
     now = [0.0]
