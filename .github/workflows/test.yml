@@ -47,7 +47,8 @@ jobs:
             # Core's own harness, pytest-homeassistant, is released with each core and pins it,
             # so its newest release names the newest core it can test (a day or so behind PyPI's).
             VERSION=$(python -c "import json,urllib.request;print(json.load(urllib.request.urlopen('https://pypi.org/pypi/pytest-homeassistant/json'))['info']['version'])")
-            HARNESS="pytest-homeassistant==$VERSION"
+            # The bluetooth extra pins the habluetooth its autouse fixtures patch; without it pip takes the newest.
+            HARNESS="pytest-homeassistant[bluetooth]==$VERSION"
           else
             # Before 2026.11 core shipped no harness; the community one pins exactly this core.
             HARNESS=pytest-homeassistant-custom-component

@@ -37,7 +37,8 @@ jobs:
           # so its newest release names the newest core it can test (a day or so behind PyPI's).
           VERSION=$(python -c "import json,urllib.request;print(json.load(urllib.request.urlopen('https://pypi.org/pypi/pytest-homeassistant/json'))['info']['version'])")
           echo "Home Assistant $VERSION"
-          pip install "homeassistant==$VERSION" "pytest-homeassistant==$VERSION"
+          # The bluetooth extra pins the habluetooth its autouse fixtures patch; without it pip takes the newest.
+          pip install "homeassistant==$VERSION" "pytest-homeassistant[bluetooth]==$VERSION"
           FRONTEND=$(python -c "import json,os,homeassistant.components.frontend as f;print(json.load(open(os.path.join(os.path.dirname(f.__file__),'manifest.json')))['requirements'][0])")
           pip install "$FRONTEND"
 
